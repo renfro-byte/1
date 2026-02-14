@@ -3,34 +3,44 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
-INCOMING_DIR = Path("incoming_audio")
-PROCESSED_DIR = Path("processed_audio")
-TRANSCRIPTS_DIR = Path("transcripts")
-LOG_PATH = Path("processed_log.json")
+from aa_paths import ensure_project_dirs, resolve_base_dir
 
 
-def load_log() -> dict:
-    if not LOG_PATH.exists():
+def load_log(log_path: Path) -> dict:
+    if not log_path.exists():
         return {}
-    with LOG_PATH.open("r", encoding="utf-8") as f:
+    with log_path.open("r", encoding="utf-8") as f:
         data = json.load(f)
     return data if isinstance(data, dict) else {}
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Audit archive integrity for American Alchemy files.")
+    parser.add_argument("--base-dir", default=None, help="Base project directory (default: iCloud Desktop/American Alchemy)")
+    return parser
+
+
 def main() -> int:
-    log_data = load_log()
+    args = build_parser().parse_args()
+    base_dir = resolve_base_dir(args.base_dir)
+    ensure_project_dirs(base_dir)
 
-    processed_audio = {p.name for p in PROCESSED_DIR.glob("*") if p.is_file()} if PROCESSED_DIR.exists() else set()
-    transcript_txt = {p.stem for p in TRANSCRIPTS_DIR.glob("*.txt")} if TRANSCRIPTS_DIR.exists() else set()
-    transcript_json = {p.stem for p in TRANSCRIPTS_DIR.glob("*.json")} if TRANSCRIPTS_DIR.exists() else set()
+    incoming_dir = base_dir / "incoming_audio"
+    processed_dir = base_dir / "processed_audio"
+    transcripts_dir = base_dir / "transcripts"
+    log_path = base_dir / "processed_log.json"
 
-    missing_txt = []
-    missing_json = []
-    missing_log = []
+    log_data = load_log(log_path)
 
+    processed_audio = {p.name for p in processed_dir.glob("*") if p.is_file()}
+    transcript_txt = {p.stem for p in transcripts_dir.glob("*.txt")}
+    transcript_json = {p.stem for p in transcripts_dir.glob("*.json")}
+
+    missing_txt, missing_json, missing_log = [], [], []
     for audio_name in sorted(processed_audio):
         stem = Path(audio_name).stem
         if stem not in transcript_txt:
@@ -40,20 +50,18 @@ def main() -> int:
         if audio_name not in log_data:
             missing_log.append(audio_name)
 
-    orphan_transcript_txt = sorted(stem for stem in transcript_txt if not any(Path(a).stem == stem for a in processed_audio))
-    orphan_transcript_json = sorted(stem for stem in transcript_json if not any(Path(a).stem == stem for a in processed_audio))
+    processed_stems = {Path(name).stem for name in processed_audio}
+    orphan_transcript_txt = sorted(stem for stem in transcript_txt if stem not in processed_stems)
+    orphan_transcript_json = sorted(stem for stem in transcript_json if stem not in processed_stems)
     orphan_log_entries = sorted(name for name in log_data if name not in processed_audio)
-
-    unprocessed_incoming = (
-        sorted(p.name for p in INCOMING_DIR.glob("*") if p.is_file()) if INCOMING_DIR.exists() else []
-    )
+    unprocessed_incoming = sorted(p.name for p in incoming_dir.glob("*") if p.is_file())
 
     print("=== AmericanAlchemy Archive Audit ===")
-    print(f"Processed audio files: {len(processed_audio)}")
-    print(f"Transcript TXT files:  {len(transcript_txt)}")
-    print(f"Transcript JSON files: {len(transcript_json)}")
-    print(f"Log entries:           {len(log_data)}")
-    print("")
+    print(f"Base directory:         {base_dir}")
+    print(f"Processed audio files:  {len(processed_audio)}")
+    print(f"Transcript TXT files:   {len(transcript_txt)}")
+    print(f"Transcript JSON files:  {len(transcript_json)}")
+    print(f"Log entries:            {len(log_data)}\n")
 
     def emit(title: str, items: list[str]) -> None:
         print(f"{title}: {len(items)}")
@@ -69,14 +77,7 @@ def main() -> int:
     emit("Unprocessed files still in incoming_audio", unprocessed_incoming)
 
     has_issue = any(
-        [
-            missing_txt,
-            missing_json,
-            missing_log,
-            orphan_transcript_txt,
-            orphan_transcript_json,
-            orphan_log_entries,
-        ]
+        [missing_txt, missing_json, missing_log, orphan_transcript_txt, orphan_transcript_json, orphan_log_entries]
     )
     return 1 if has_issue else 0
 

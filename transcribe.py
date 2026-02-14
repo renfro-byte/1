@@ -17,12 +17,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from faster_whisper import WhisperModel
-
-INCOMING_DIR = Path("incoming_audio")
-PROCESSED_DIR = Path("processed_audio")
-TRANSCRIPTS_DIR = Path("transcripts")
-PROCESSED_LOG_PATH = Path("processed_log.json")
+from aa_paths import ensure_project_dirs, resolve_base_dir
 
 SUPPORTED_SUFFIXES = {
     ".mp3",
@@ -60,11 +55,11 @@ def atomic_write_text(path: Path, text: str) -> None:
     temp_path.replace(path)
 
 
-def load_processed_log() -> dict[str, dict[str, Any]]:
-    if not PROCESSED_LOG_PATH.exists():
+def load_processed_log(processed_log_path: Path) -> dict[str, dict[str, Any]]:
+    if not processed_log_path.exists():
         return {}
 
-    with PROCESSED_LOG_PATH.open("r", encoding="utf-8") as f:
+    with processed_log_path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
     if not isinstance(data, dict):
@@ -73,8 +68,8 @@ def load_processed_log() -> dict[str, dict[str, Any]]:
     return data
 
 
-def save_processed_log(log_data: dict[str, dict[str, Any]]) -> None:
-    atomic_write_json(PROCESSED_LOG_PATH, log_data)
+def save_processed_log(log_data: dict[str, dict[str, Any]], processed_log_path: Path) -> None:
+    atomic_write_json(processed_log_path, log_data)
 
 
 def format_timestamp(seconds: float) -> str:
@@ -88,17 +83,17 @@ def format_timestamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
-def discover_audio_files() -> list[Path]:
-    if not INCOMING_DIR.exists():
+def discover_audio_files(incoming_dir: Path) -> list[Path]:
+    if not incoming_dir.exists():
         return []
     return sorted(
         p
-        for p in INCOMING_DIR.iterdir()
+        for p in incoming_dir.iterdir()
         if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES
     )
 
 
-def transcribe_file(model: WhisperModel, audio_path: Path, language: str | None) -> tuple[str, dict[str, Any]]:
+def transcribe_file(model: Any, audio_path: Path, language: str | None) -> tuple[str, dict[str, Any]]:
     segments_iter, info = model.transcribe(str(audio_path), language=language, vad_filter=True)
 
     segments_payload = []
@@ -144,14 +139,17 @@ def transcribe_file(model: WhisperModel, audio_path: Path, language: str | None)
 
 def process_audio_file(
     audio_path: Path,
-    model: WhisperModel,
+    model: Any,
     log_data: dict[str, dict[str, Any]],
     model_name: str,
     language: str | None,
+    transcripts_dir: Path,
+    processed_dir: Path,
+    processed_log_path: Path,
 ) -> bool:
     basename = audio_path.stem
-    transcript_txt_path = TRANSCRIPTS_DIR / f"{basename}.txt"
-    transcript_json_path = TRANSCRIPTS_DIR / f"{basename}.json"
+    transcript_txt_path = transcripts_dir / f"{basename}.txt"
+    transcript_json_path = transcripts_dir / f"{basename}.json"
 
     try:
         txt, transcript_json = transcribe_file(model, audio_path, language)
@@ -161,8 +159,8 @@ def process_audio_file(
         atomic_write_text(transcript_txt_path, txt)
         atomic_write_json(transcript_json_path, transcript_json)
 
-        destination = PROCESSED_DIR / audio_path.name
-        PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+        destination = processed_dir / audio_path.name
+        processed_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(audio_path), str(destination))
 
         log_data[audio_path.name] = {
@@ -172,7 +170,7 @@ def process_audio_file(
             "transcript_json": str(transcript_json_path.as_posix()),
             "model_used": model_name,
         }
-        save_processed_log(log_data)
+        save_processed_log(log_data, processed_log_path)
         print(f"Processed: {audio_path.name}")
         return True
     except Exception as exc:  # noqa: BLE001 - per-file resilience required
@@ -185,28 +183,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", default="small", help="faster-whisper model size/path (default: small)")
     parser.add_argument("--compute-type", default="int8", help="Compute type for WhisperModel (default: int8)")
     parser.add_argument("--language", default=None, help="Optional language code override (e.g., en)")
+    parser.add_argument("--base-dir", default=None, help="Base project directory (default: iCloud Desktop/American Alchemy)")
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
 
-    INCOMING_DIR.mkdir(parents=True, exist_ok=True)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    base_dir = resolve_base_dir(args.base_dir)
+    ensure_project_dirs(base_dir)
+
+    incoming_dir = base_dir / "incoming_audio"
+    processed_dir = base_dir / "processed_audio"
+    transcripts_dir = base_dir / "transcripts"
+    processed_log_path = base_dir / "processed_log.json"
+
+    print(f"Using base directory: {base_dir}")
 
     try:
-        log_data = load_processed_log()
+        log_data = load_processed_log(processed_log_path)
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR reading processed_log.json: {exc}", file=sys.stderr)
         return 2
 
-    audio_files = discover_audio_files()
+    audio_files = discover_audio_files(incoming_dir)
     pending = [p for p in audio_files if p.name not in log_data]
 
     if not pending:
-        print("No unprocessed audio files found in incoming_audio/.")
+        print(f"No unprocessed audio files found in {incoming_dir}/.")
         return 0
+
+    try:
+        from faster_whisper import WhisperModel
+    except ModuleNotFoundError:
+        print("ERROR: faster-whisper is not installed. Activate your venv and run: pip install faster-whisper", file=sys.stderr)
+        return 2
 
     try:
         model = WhisperModel(args.model, device="cpu", compute_type=args.compute_type)
@@ -216,7 +227,16 @@ def main() -> int:
 
     success = 0
     for audio_path in pending:
-        if process_audio_file(audio_path, model, log_data, args.model, args.language):
+        if process_audio_file(
+            audio_path,
+            model,
+            log_data,
+            args.model,
+            args.language,
+            transcripts_dir,
+            processed_dir,
+            processed_log_path,
+        ):
             success += 1
 
     print(f"Done. Successful: {success}, Failed: {len(pending) - success}")
